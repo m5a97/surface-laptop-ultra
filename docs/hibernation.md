@@ -77,13 +77,15 @@ Not solved yet. Known so far (2026-12-26):
 
 - It hangs once the drivers are suspended, also with `pm_test=platform`, so
   before the SoC really sleeps. The whole machine stops, without a panic or log.
-- Unbinding the USB4 routers and the light sensor hub after a resume and binding
-  them again later gave 31 sleeps without a hang. Only registering the USB4
-  routers with the power controller again (`power-wrap-reprobe`) wasn't enough.
-- Suspected: the light sensor hub. Its interrupt line fired more than 100,000
-  times in 95 s after a resume. One gap is known: the power-off clears the trigger
-  types in the interrupt controller, and `mtk_eint_do_resume()` restores only the
-  mask. A patch for that is being reviewed; it hasn't run yet and isn't included.
+- Unbinding the USB4 host interfaces and the light sensor hub after a resume and
+  binding them again later gave 31 sleeps without a hang. So something in these
+  two is not set up again. Registering the USB4 routers with the power controller
+  again (`power-wrap-reprobe`) was not enough.
+- One gap is known: the power-off clears the trigger types in the interrupt
+  controller, and `mtk_eint_do_resume()` restores only the mask. After a resume,
+  the line of the light sensor hub fired about 100,000 times within seconds.
+  Whether that causes the hang is open. A patch is being reviewed; it hasn't run
+  yet and isn't included.
 
 ## How it works
 
