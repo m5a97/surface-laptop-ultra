@@ -17,9 +17,13 @@
 #  - power-wrap-reprobe: the SSPM forgets every device at a power-off. Register
 #    what the loader kernel does not, and drop a second D0, which would keep a
 #    device powered in the next s2idle.
+#  - eint-trigger-types: a power-off clears trigger type, polarity and debounce
+#    time of the interrupt lines that drivers set once, in probe. Restore them.
 #  - soundwire-no-gated-access: no transfer while the clock of the bus is off.
 #  - pci-pwrap-panic, dpm-watchdog-all-phases: panic with a log where the laptop
 #    stopped without a trace.
+# Light sensor hub (n1x-spi-hid, keep-still-while-asleep): its reset work ran on
+# while the devices were suspended, and its interrupt line stayed unmasked.
 # The approach of the first ones is from
 # github.com/siliconpravda/nvidia-n1x-linux-hibernate.
 { nixos-on-arm }:
@@ -38,6 +42,16 @@ let
     inherit sources;
     kernel = config.boot.kernelPackages.kernel;
   };
+
+  # nixos-on-arm's light sensor driver with a fix. Replaces its copy below.
+  spiHid =
+    (pkgs.callPackage "${nixos-on-arm}/packages/surface-ultra/n1x-spi-hid" {
+      inherit sources;
+      inherit (config.boot.kernelPackages) kernel;
+    }).overrideAttrs
+      (old: {
+        patches = (old.patches or [ ]) ++ [ ../pkgs/n1x-spi-hid/keep-still-while-asleep.patch ];
+      });
 
   kernelPatch = name: {
     name = "hibernate-${name}";
@@ -183,8 +197,13 @@ in
         "power-wrap-reprobe"
         "pci-pwrap-panic"
         "dpm-watchdog-all-phases"
+        "eint-trigger-types"
       ]
     );
+
+    hardware.surface-laptop-ultra.enableSpiHidAls = lib.mkForce false; # replaced by spiHid
+    boot.extraModulePackages = [ spiHid ];
+    boot.kernelModules = [ "n1x_spi_hid" ];
 
     hardware.nvidia.package = lib.mkForce (
       nvidia

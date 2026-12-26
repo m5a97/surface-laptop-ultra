@@ -1,0 +1,284 @@
+Subject: [PATCH] pinctrl: mediatek: eint: keep the trigger types over hibernation
+
+mtk_eint_do_resume() writes the mask of the EINTs and nothing else. That is
+enough for a suspend, but a hibernation cuts the power: trigger type, polarity
+and debounce time are lost. They are only written by irq_set_type() and
+set_debounce(), which most drivers call once, in probe. The loader kernel sets
+them for its built-in drivers only.
+
+Save the three settings in .freeze_noirq and put back what differs in
+.restore_noirq, with all lines masked, and log it.
+
+On the MT8901 the sensor hub uses EINT 190 with a falling edge, set by a module.
+After a restore its interrupt fired about 100000 times within seconds.
+
+The callbacks also ran without a check for a pinctrl whose EINT part failed to
+initialise, which the probe allows, and the debug output of the wake mask read
+beyond the arrays. Fix both.
+
+--- a/drivers/pinctrl/mediatek/mtk-eint.c
++++ b/drivers/pinctrl/mediatek/mtk-eint.c
+@@ -556,7 +556,7 @@
+ 
+ 	mtk_eint_chip_write_mask(eint, eint->wake_mask);
+ 	for (i = 0; i < eint->nbase; i++) {
+-		for (j = 0; j < (eint->hw->ap_num >> 5) + 1 && j < 32; j++) {
++		for (j = 0; j < DIV_ROUND_UP(eint->base_pin_num[i], 32); j++) {
+ 			if (eint->wake_mask[i][j])
+ 				pr_info("mtk-eint-debug: suspend wake_mask[%u][%u]=0x%08x\n",
+ 					i, j, eint->wake_mask[i][j]);
+@@ -577,6 +577,134 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_eint_do_resume);
+ 
++/*
++ * A power-off, as in a hibernation, takes the trigger type, the polarity and
++ * the debounce time of every EINT. Only irq_set_type() and set_debounce()
++ * write them, and most drivers call those once, in probe. Without this an
++ * edge-triggered line may come back level-triggered and fire without end.
++ */
++void mtk_eint_do_freeze(struct mtk_eint *eint)
++{
++	unsigned int i, inst, port, idx;
++	void __iomem *reg;
++
++	for (inst = 0; inst < eint->nbase; inst++) {
++		for (port = 0; port < DIV_ROUND_UP(eint->base_pin_num[inst], 32); port++) {
++			reg = eint->base[inst] + port * 4;
++			eint->saved_sens[inst][port] = readl(reg + eint->regs->sens);
++			eint->saved_pol[inst][port] = readl(reg + eint->regs->pol);
++		}
++	}
++
++	for (i = 0; i < eint->hw->ap_num; i++) {
++		inst = eint->pins[i].instance;
++		if (inst >= eint->nbase || !eint->pins[i].debounce)
++			continue;
++		idx = eint->pins[i].index;
++		reg = eint->base[inst] + (idx / 4) * 4 + eint->regs->dbnc_ctrl;
++		eint->saved_dbnc[i] = (readl(reg) >> ((idx % 4) * 8)) &
++				      ~MTK_EINT_DBNC_RST_BIT;
++	}
++}
++EXPORT_SYMBOL_GPL(mtk_eint_do_freeze);
++
++/* The lines of a port that exist: the last port of an instance is not full. */
++static u32 mtk_eint_port_lines(struct mtk_eint *eint, unsigned int inst,
++			       unsigned int port)
++{
++	unsigned int n = eint->base_pin_num[inst] - port * 32;
++
++	return n >= 32 ? 0xffffffff : BIT(n) - 1;
++}
++
++/* Call before mtk_eint_do_resume(), which unmasks the lines again. */
++void mtk_eint_do_restore(struct mtk_eint *eint)
++{
++	unsigned int i, inst, port, idx, shift, tries, changed = 0;
++	u32 lines, sens, pol, old_sens, old_pol, diff;
++	void __iomem *reg;
++	u8 dbnc;
++	int level;
++
++	for (inst = 0; inst < eint->nbase; inst++) {
++		for (port = 0; port < DIV_ROUND_UP(eint->base_pin_num[inst], 32); port++) {
++			reg = eint->base[inst] + port * 4;
++			lines = mtk_eint_port_lines(eint, inst, port);
++			sens = eint->saved_sens[inst][port];
++			pol = eint->saved_pol[inst][port];
++
++			/* nothing may fire with a half restored type */
++			writel(lines, reg + eint->regs->mask_set);
++			writel(0xffffffff, reg + eint->regs->dom_en);
++
++			old_sens = readl(reg + eint->regs->sens);
++			old_pol = readl(reg + eint->regs->pol);
++			diff = ((old_sens ^ sens) | (old_pol ^ pol)) & lines;
++			if (!diff)
++				continue;
++
++			writel(diff & pol, reg + eint->regs->pol_set);
++			writel(diff & ~pol, reg + eint->regs->pol_clr);
++			writel(diff & sens, reg + eint->regs->sens_set);
++			writel(diff & ~sens, reg + eint->regs->sens_clr);
++			/* drop what these lines latched with the wrong type */
++			writel(diff, reg + eint->regs->ack);
++
++			changed += hweight32(diff);
++			dev_info(eint->dev,
++				 "EINT instance %u port %u: level %08x -> %08x, polarity %08x -> %08x, in use %08x\n",
++				 inst, port, old_sens, sens, old_pol, pol,
++				 eint->cur_mask[inst][port]);
++		}
++	}
++
++	for (i = 0; i < eint->hw->ap_num; i++) {
++		inst = eint->pins[i].instance;
++		if (inst >= eint->nbase)
++			continue;
++		idx = eint->pins[i].index;
++
++		if (eint->pins[i].debounce) {
++			shift = (idx % 4) * 8;
++			reg = eint->base[inst] + (idx / 4) * 4;
++			dbnc = (readl(reg + eint->regs->dbnc_ctrl) >> shift) &
++			       ~MTK_EINT_DBNC_RST_BIT;
++			if (dbnc != eint->saved_dbnc[i]) {
++				dev_info(eint->dev, "EINT %u: debounce %02x -> %02x\n",
++					 i, dbnc, eint->saved_dbnc[i]);
++				dbnc = eint->saved_dbnc[i];
++				writel(0xffU << shift, reg + eint->regs->dbnc_clr);
++				if (dbnc & MTK_EINT_DBNC_SET_EN)
++					dbnc |= MTK_EINT_DBNC_RST_BIT;
++				writel((u32)dbnc << shift, reg + eint->regs->dbnc_set);
++				/* more than 2T for the reset of the counter */
++				udelay(1);
++				writel(BIT(idx & 0x1f), eint->base[inst] +
++				       (idx / 32) * 4 + eint->regs->ack);
++			}
++		}
++
++		/*
++		 * Both edges: wait for the edge that leaves the present level,
++		 * as mtk_eint_flip_edge() does, but not without end.
++		 */
++		if (!eint->pins[i].dual_edge ||
++		    !(eint->cur_mask[inst][idx >> 5] & BIT(idx & 0x1f)))
++			continue;
++		reg = eint->base[inst] + (idx / 32) * 4;
++		for (tries = 0; tries < 10; tries++) {
++			level = eint->gpio_xlate->get_gpio_state(eint->pctl, i);
++			writel(BIT(idx & 0x1f), reg + (level ? eint->regs->pol_clr :
++							       eint->regs->pol_set));
++			if (eint->gpio_xlate->get_gpio_state(eint->pctl, i) == level)
++				break;
++		}
++	}
++
++	dev_info(eint->dev, "EINT: trigger types checked, %u lines had changed\n", changed);
++}
++EXPORT_SYMBOL_GPL(mtk_eint_do_restore);
++
+ int mtk_eint_set_debounce(struct mtk_eint *eint, unsigned long eint_num,
+ 			  unsigned int debounce)
+ {
+@@ -718,6 +846,14 @@
+ 	if (!eint->cur_mask)
+ 		goto err_cur_mask;
+ 
++	eint->saved_sens = devm_kcalloc(eint->dev, eint->nbase,
++					sizeof(*eint->saved_sens), GFP_KERNEL);
++	eint->saved_pol = devm_kcalloc(eint->dev, eint->nbase,
++				       sizeof(*eint->saved_pol), GFP_KERNEL);
++	eint->saved_dbnc = devm_kzalloc(eint->dev, eint->hw->ap_num, GFP_KERNEL);
++	if (!eint->saved_sens || !eint->saved_pol || !eint->saved_dbnc)
++		goto err_saved;
++
+ 	for (i = 0; i < eint->nbase; i++) {
+ 		eint->pin_list[i] = devm_kzalloc(eint->dev,
+ 						 eint->base_pin_num[i] * sizeof(**eint->pin_list),
+@@ -729,7 +865,12 @@
+ 		eint->cur_mask[i] = devm_kzalloc(eint->dev,
+ 						 port * sizeof(**eint->cur_mask),
+ 						 GFP_KERNEL);
+-		if (!eint->pin_list[i] || !eint->wake_mask[i] || !eint->cur_mask[i])
++		eint->saved_sens[i] = devm_kcalloc(eint->dev, port,
++						   sizeof(**eint->saved_sens), GFP_KERNEL);
++		eint->saved_pol[i] = devm_kcalloc(eint->dev, port,
++						  sizeof(**eint->saved_pol), GFP_KERNEL);
++		if (!eint->pin_list[i] || !eint->wake_mask[i] || !eint->cur_mask[i] ||
++		    !eint->saved_sens[i] || !eint->saved_pol[i])
+ 			goto err_eint;
+ 	}
+ 
+@@ -771,8 +912,14 @@
+ 	for (i = 0; i < eint->nbase; i++) {
+ 		devm_kfree(eint->dev, eint->cur_mask[i]);
+ 		devm_kfree(eint->dev, eint->wake_mask[i]);
++		devm_kfree(eint->dev, eint->saved_sens[i]);
++		devm_kfree(eint->dev, eint->saved_pol[i]);
+ 		devm_kfree(eint->dev, eint->pin_list[i]);
+ 	}
++err_saved:
++	devm_kfree(eint->dev, eint->saved_sens);
++	devm_kfree(eint->dev, eint->saved_pol);
++	devm_kfree(eint->dev, eint->saved_dbnc);
+ 	devm_kfree(eint->dev, eint->cur_mask);
+ err_cur_mask:
+ 	devm_kfree(eint->dev, eint->wake_mask);
+--- a/drivers/pinctrl/mediatek/mtk-eint.h
++++ b/drivers/pinctrl/mediatek/mtk-eint.h
+@@ -81,6 +81,11 @@
+ 	u32 **wake_mask;
+ 	u32 **cur_mask;
+ 
++	/* Type, polarity and debounce time, saved over a hibernation */
++	u32 **saved_sens;
++	u32 **saved_pol;
++	u8 *saved_dbnc;
++
+ 	/* Used to fit into various EINT device */
+ 	const struct mtk_eint_hw *hw;
+ 	const struct mtk_eint_regs *regs;
+@@ -106,6 +111,8 @@
+ int mtk_eint_do_init(struct mtk_eint *eint, struct mtk_eint_pin *eint_pin);
+ int mtk_eint_do_suspend(struct mtk_eint *eint);
+ int mtk_eint_do_resume(struct mtk_eint *eint);
++void mtk_eint_do_freeze(struct mtk_eint *eint);
++void mtk_eint_do_restore(struct mtk_eint *eint);
+ int mtk_eint_set_debounce(struct mtk_eint *eint, unsigned long eint_n,
+ 			  unsigned int debounce);
+ int mtk_eint_find_irq(struct mtk_eint *eint, unsigned long eint_n);
+@@ -127,6 +134,14 @@
+ 	return -EOPNOTSUPP;
+ }
+ 
++static inline void mtk_eint_do_freeze(struct mtk_eint *eint)
++{
++}
++
++static inline void mtk_eint_do_restore(struct mtk_eint *eint)
++{
++}
++
+ static inline int mtk_eint_set_debounce(struct mtk_eint *eint, unsigned long eint_n,
+ 			  unsigned int debounce)
+ {
+--- a/drivers/pinctrl/mediatek/pinctrl-paris.c
++++ b/drivers/pinctrl/mediatek/pinctrl-paris.c
+@@ -1167,14 +1167,14 @@
+ {
+ 	struct mtk_pinctrl *pctl = dev_get_drvdata(device);
+ 
+-	return mtk_eint_do_suspend(pctl->eint);
++	return pctl->eint ? mtk_eint_do_suspend(pctl->eint) : 0;
+ }
+ 
+ static int mtk_paris_pinctrl_resume(struct device *device)
+ {
+ 	struct mtk_pinctrl *pctl = dev_get_drvdata(device);
+ 
+-	return mtk_eint_do_resume(pctl->eint);
++	return pctl->eint ? mtk_eint_do_resume(pctl->eint) : 0;
+ }
+ 
+ /*
+@@ -1194,6 +1194,8 @@
+ 		else
+ 			pctl->saved_drv[i] = val;
+ 	}
++	if (pctl->eint)
++		mtk_eint_do_freeze(pctl->eint);
+ 
+ 	return mtk_paris_pinctrl_suspend(device);
+ }
+@@ -1220,6 +1222,9 @@
+ 				 desc->name);
+ 	}
+ 
++	if (pctl->eint)
++		mtk_eint_do_restore(pctl->eint);
++
+ 	return mtk_paris_pinctrl_resume(device);
+ }
+ 

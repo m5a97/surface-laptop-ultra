@@ -1,18 +1,16 @@
 # Hibernation
 
-Status: experimental, off by default. Hibernation itself works, **sleeping
-afterwards does not**.
+Status: experimental, off by default.
 
 On one Surface Laptop Ultra (128 GB), with the NVIDIA driver loaded and Plasma
-(Wayland) and all applications open, the laptop came back from 10 of 10
+(Wayland) and all applications open, the laptop came back from 11 of 11
 power-offs between 2026-12-24 and 2026-12-26.
 
 > [!WARNING]
-> **After a resume, restart before the laptop sleeps again.** In all 5 sessions
-> where it slept after a resume with no driver reloaded first, it hung in one of
-> the first sleeps (suspend-to-idle): black screen, no reaction, only holding
-> the power button helps. Unsaved work is lost, and on battery it runs until it
-> is empty. In a fresh boot, sleep works. See
+> **Save your work before the laptop sleeps after a resume, or restart first.**
+> Sleep (suspend-to-idle) after a resume used to hang the laptop: black screen,
+> only holding the power button helps. With the latest two patches, 11 of 11
+> sleeps came back, but all in one session and all short. See
 > [Sleep after a resume](#sleep-after-a-resume).
 
 ## Enable
@@ -47,10 +45,8 @@ hibernation is then refused.
 - Wi-Fi (up to a minute to reconnect), Bluetooth, swap, `nvidia-smi`.
 - An aborted hibernation brings the desktop back.
 
-## Doesn't work
+## Limits
 
-- **Sleep after a resume**, see above. Closing the lid or an idle timeout is
-  enough to trigger the hang.
 - **CUDA programs**: hibernation is refused while one runs.
 - **Much memory in use**: refused above half of the RAM minus 3 GiB, or if it
   doesn't fit into the free swap.
@@ -63,8 +59,18 @@ hibernation is then refused.
 - About 50 s of black screen before the image is written. "hard LOCKUP"
   messages in that time are harmless.
 
-Not tested: a second hibernation in the same session, external displays, USB4
-devices, a night switched off, other memory sizes, GNOME.
+Not tested: a long sleep after a resume, a second hibernation in the same
+session, external displays, USB4 devices, a night switched off, other memory
+sizes, GNOME.
+
+Open after the latest test:
+
+- After the last sleep the light sensor read 0 and sent no interrupts. It may
+  just have been dark; not checked yet.
+- One of the speaker amplifiers failed to start its DSP firmware once. A later
+  start was logged.
+- The three full sleeps ended after 13 to 22 s with an interrupt of the power
+  button. Whether somebody pressed it isn't confirmed.
 
 If the GPU doesn't come back, or a driver hangs on the way, the kernel is meant
 to panic and reboot after 10 s, with the log in `/var/lib/systemd/pstore`. The
@@ -73,19 +79,32 @@ power button.
 
 ## Sleep after a resume
 
-Not solved yet. Known so far (2026-12-26):
+Without `eint-trigger-types` and the patch for `n1x-spi-hid`, the laptop hung in
+one of the first sleeps in all 5 sessions where it slept after a resume with no
+driver reloaded first. It stopped once the drivers were suspended, also with
+`pm_test=platform`, without a panic or log.
 
-- It hangs once the drivers are suspended, also with `pm_test=platform`, so
-  before the SoC really sleeps. The whole machine stops, without a panic or log.
-- Unbinding the USB4 host interfaces and the light sensor hub after a resume and
-  binding them again later gave 31 sleeps without a hang. So something in these
-  two is not set up again. Registering the USB4 routers with the power controller
-  again (`power-wrap-reprobe`) was not enough.
-- One gap is known: the power-off clears the trigger types in the interrupt
-  controller, and `mtk_eint_do_resume()` restores only the mask. After a resume,
-  the line of the light sensor hub fired about 100,000 times within seconds.
-  Whether that causes the hang is open. A patch is being reviewed; it hasn't run
-  yet and isn't included.
+Two faults were found, and both are fixed:
+
+- **Lost trigger types.** The power-off clears trigger type, polarity and
+  debounce time in the interrupt controller (EINT), and `mtk_eint_do_resume()`
+  restores only the mask. After the resume the log shows the light sensor hub
+  (EINT 190), the power button (46) and the Surface controller's wake line (20)
+  with a wrong type, and five debounce times gone. The edge-triggered line of the
+  sensor hub then fired without end: about 10,000 errors in the log. With the
+  patch there were none.
+- **Work during the suspend.** The reset work of `n1x-spi-hid` is on a workqueue
+  that isn't frozen, so it still talked to the hub when the SPI controller was
+  already off. The interrupt line stayed unmasked as well.
+
+With both patches and no driver reloaded, 11 of 11 sleeps after a resume came
+back (2026-12-26): 8 with `pm_test=platform` and 3 full ones, which reached the
+deepest idle state but lasted only 13 to 22 s. The patches were tested together,
+so which of the two stopped the hang is open, and one session doesn't prove that
+it is gone.
+
+If it comes back, the next suspect is the USB4 host interface: reloading its
+driver and the one of the sensor hub had also avoided the hang, in 31 sleeps.
 
 ## How it works
 

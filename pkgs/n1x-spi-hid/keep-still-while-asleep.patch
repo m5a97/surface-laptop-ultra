@@ -1,0 +1,259 @@
+Subject: [PATCH] n1x-spi-hid: keep still while the system sleeps
+
+reset_work is on a workqueue that is not frozen, and nothing waited for it: with
+the hub in a reset loop after a hibernation, a request for the device descriptor
+ran into its timeout with the system in the noirq phase and the SPI controller
+off. The interrupt line stayed unmasked, too. Nobody requests the EINT, so
+suspend_device_irqs() skips it, and its flow handler only acks.
+
+Wait for reset_work in .prepare, while the hub can still answer, and keep it from
+doing anything until .complete. Mask the line while the hub sleeps. In resume, set
+the trigger type before unmasking it: a hibernation cuts the power of the
+interrupt controller.
+
+--- a/spi-hid.h
++++ b/spi-hid.h
+@@ -27,6 +27,7 @@
+  * @assert_reset: do sequencing to assert the reset line
+  * @deassert_reset: do sequencing to deassert the reset line
+  * @sleep_minimal_reset_delay: minimal sleep delay during reset
++ * @irq_gate: optional, keep the interrupt line itself quiet over a system sleep
+  */
+ struct spihid_ops {
+ 	int (*power_up)(struct spihid_ops *ops);
+@@ -34,6 +35,7 @@
+ 	int (*assert_reset)(struct spihid_ops *ops);
+ 	int (*deassert_reset)(struct spihid_ops *ops);
+ 	void (*sleep_minimal_reset_delay)(struct spihid_ops *ops);
++	void (*irq_gate)(struct spihid_ops *ops, bool closed);
+ };
+ 
+ int spi_hid_core_probe(struct spi_device *spi, struct spihid_ops *ops,
+--- a/spi-hid-acpi.c
++++ b/spi-hid-acpi.c
+@@ -49,6 +49,7 @@
+ 	u32 post_power_on_delay_ms;
+ 	u32 minimal_reset_delay_ms;
+ 	struct acpi_device *adev;
++	struct n1x_eint_bridge *bridge;
+ };
+ 
+ /* HID SPI Device: 6e2ac436-0fcf41af-a265-b32a220dcfab */
+@@ -256,6 +257,41 @@
+ 	raw_spin_unlock(&b->lock);
+ }
+ 
++/*
++ * suspend_device_irqs() skips the EINT, because nobody requested it, and the
++ * flow handler above only acks. Mask it while the hub sleeps. Opening it sets
++ * the type again: a hibernation cuts the power of the interrupt controller.
++ */
++static void spi_hid_acpi_irq_gate(struct spihid_ops *ops, bool closed)
++{
++	struct spi_hid_acpi_config *conf = container_of(ops,
++							struct spi_hid_acpi_config,
++							ops);
++	struct n1x_eint_bridge *b = conf->bridge;
++	struct irq_data *d;
++	unsigned long flags;
++
++	if (!b)
++		return;
++
++	d = irq_get_irq_data(b->eint_irq);
++	if (closed) {
++		d->chip->irq_mask(d);
++		/* wait for a handler that is still running */
++		raw_spin_lock_irqsave(&b->lock, flags);
++		raw_spin_unlock_irqrestore(&b->lock, flags);
++	} else {
++		if (irq_set_irq_type(b->eint_irq, IRQ_TYPE_EDGE_FALLING)) {
++			dev_err(&b->spi->dev, "N1X: EINT type not set, left masked\n");
++			return;
++		}
++		d->chip->irq_ack(d);
++		d->chip->irq_unmask(d);
++	}
++	dev_info(&b->spi->dev, "N1X: EINT %s, %lu edges so far\n",
++		 closed ? "masked" : "unmasked", READ_ONCE(b->edges));
++}
++
+ static void n1x_eint_bridge_release(void *data)
+ {
+ 	struct n1x_eint_bridge *b = data;
+@@ -280,7 +316,8 @@
+ }
+ 
+ /* Returns the simulated IRQ to use as spi->irq, or a negative error. */
+-static int n1x_eint_bridge_setup(struct spi_device *spi)
++static int n1x_eint_bridge_setup(struct spi_device *spi,
++				 struct spi_hid_acpi_config *config)
+ {
+ 	struct device *dev = &spi->dev;
+ 	struct n1x_eint_bridge *b;
+@@ -338,6 +375,9 @@
+ 	d->chip->irq_ack(d);
+ 	d->chip->irq_unmask(d);
+ 
++	config->bridge = b;
++	config->ops.irq_gate = spi_hid_acpi_irq_gate;
++
+ 	dev_info(dev, "N1X: EINT %d (irq %u) forwarded to irq %u\n",
+ 		 N1X_EINT_NUM, b->eint_irq, b->sim_irq);
+ 	return b->sim_irq;
+@@ -380,7 +420,7 @@
+ 	}
+ 
+ 	if (spi->irq <= 0) {
+-		error = n1x_eint_bridge_setup(spi);
++		error = n1x_eint_bridge_setup(spi, config);
+ 		if (error < 0)
+ 			return dev_err_probe(dev, error, "N1X: no EINT bridge\n");
+ 		spi->irq = error;
+--- a/spi-hid-core.h
++++ b/spi-hid-core.h
+@@ -80,6 +80,7 @@
+ 	atomic_t n1x_irqs;			/* N1X: interrupts handled, for the watchdog */
+ 	int n1x_irqs_at_resume;
+ 	int n1x_tries;
++	bool check_resume;			/* N1X: start resume_check in .complete */
+ 	struct work_struct panel_follower_work;
+ 
+ 	/* Control lock to ensure complete output transaction. */
+--- a/spi-hid-core.c
++++ b/spi-hid-core.c
+@@ -104,6 +104,12 @@
+ #define SPI_HID_CREATE_DEVICE	4
+ #define SPI_HID_RESUME_CHECK_MS	3000	/* N1X: see spi_hid_resume_check() */
+ #define SPI_HID_ERROR	5
++/*
++ * Set from .prepare to .complete: reset_work leaves everything alone. It is on a
++ * workqueue that is not frozen, talks to the hub, and adds and removes the HID
++ * device, none of which may happen while the devices are being suspended.
++ */
++#define SPI_HID_PM_TRANSITION	6
+ 
+ /* Processed data from input report header */
+ struct spi_hid_input_header {
+@@ -432,6 +438,12 @@
+ 	disable_irq(shid->spi->irq);
+ 
+ 	if (!device_may_wakeup(dev)) {
++		if (shid->ops->irq_gate)
++			shid->ops->irq_gate(shid->ops, true);
++		/* the resume resets the hub: what was pending is obsolete */
++		clear_bit(SPI_HID_RESET_RESPONSE, &shid->flags);
++		clear_bit(SPI_HID_CREATE_DEVICE, &shid->flags);
++		clear_bit(SPI_HID_ERROR, &shid->flags);
+ 		set_bit(SPI_HID_RESET_PENDING, &shid->flags);
+ 
+ 		shid->ops->assert_reset(shid->ops);
+@@ -442,6 +454,8 @@
+ 			shid->regulator_error_count++;
+ 			shid->regulator_last_error = error;
+ 			/* Undo partial suspend before returning error */
++			if (shid->ops->irq_gate)
++				shid->ops->irq_gate(shid->ops, false);
+ 			shid->ops->deassert_reset(shid->ops);
+ 			clear_bit(SPI_HID_RESET_PENDING, &shid->flags);
+ 			enable_irq(shid->spi->irq);
+@@ -476,6 +490,8 @@
+ 				return error;
+ 			}
+ 			shid->power_state = HIDSPI_ON;
++			if (shid->ops->irq_gate)
++				shid->ops->irq_gate(shid->ops, false);
+ 			shid->ops->deassert_reset(shid->ops);
+ 		}
+ 	}
+@@ -485,7 +501,6 @@
+ 	enable_irq(shid->spi->irq);
+ 	dev_info(dev, "N1X: resume: may_wakeup %d, flags %#lx, power %d\n",
+ 		 device_may_wakeup(dev), shid->flags, shid->power_state);
+-	schedule_delayed_work(&shid->resume_check, msecs_to_jiffies(SPI_HID_RESUME_CHECK_MS));
+ 
+ 	if (shid->hid) {
+ 		error = hid_driver_reset_resume(shid->hid);
+@@ -496,6 +511,8 @@
+ 			disable_irq(shid->spi->irq);
+ 			if (!device_may_wakeup(dev)) {
+ 				set_bit(SPI_HID_RESET_PENDING, &shid->flags);
++				if (shid->ops->irq_gate)
++					shid->ops->irq_gate(shid->ops, true);
+ 				shid->ops->assert_reset(shid->ops);
+ 				shid->ops->power_down(shid->ops);
+ 				shid->power_state = HIDSPI_OFF;
+@@ -503,6 +520,13 @@
+ 			return error;
+ 		}
+ 	}
++
++	/* .complete starts it, but a panel follower resumes outside of that */
++	if (test_bit(SPI_HID_PM_TRANSITION, &shid->flags))
++		shid->check_resume = true;
++	else
++		schedule_delayed_work(&shid->resume_check,
++				      msecs_to_jiffies(SPI_HID_RESUME_CHECK_MS));
+ 	return 0;
+ }
+ 
+@@ -879,6 +903,10 @@
+ 	int error = 0;
+ 	bool resched = false;
+ 
++	/* .complete queues it again */
++	if (test_bit(SPI_HID_PM_TRANSITION, &shid->flags))
++		return;
++
+ 	if (test_and_clear_bit(SPI_HID_RESET_RESPONSE, &shid->flags)) {
+ 		spi_hid_reset_response(shid);
+ 		resched = true;
+@@ -1724,6 +1752,39 @@
+ 		dev_pm_clear_wake_irq(dev);
+ }
+ 
++/* Runs before the first device suspends, so the hub can still answer. */
++static int spi_hid_core_pm_prepare(struct device *dev)
++{
++	struct spi_hid *shid = dev_get_drvdata(dev);
++
++	if (shid->is_panel_follower)
++		return 0;
++
++	cancel_delayed_work_sync(&shid->resume_check);
++	set_bit(SPI_HID_PM_TRANSITION, &shid->flags);
++	cancel_work_sync(&shid->reset_work);
++
++	return 0;
++}
++
++/* After the last device has resumed, or after a transition that was aborted. */
++static void spi_hid_core_pm_complete(struct device *dev)
++{
++	struct spi_hid *shid = dev_get_drvdata(dev);
++
++	if (shid->is_panel_follower)
++		return;
++
++	clear_bit(SPI_HID_PM_TRANSITION, &shid->flags);
++	schedule_work(&shid->reset_work); /* does nothing without a request */
++
++	if (shid->check_resume) {
++		shid->check_resume = false;
++		schedule_delayed_work(&shid->resume_check,
++				      msecs_to_jiffies(SPI_HID_RESUME_CHECK_MS));
++	}
++}
++
+ static int spi_hid_core_pm_suspend(struct device *dev)
+ {
+ 	struct spi_hid *shid = dev_get_drvdata(dev);
+@@ -1745,6 +1806,8 @@
+ }
+ 
+ const struct dev_pm_ops spi_hid_core_pm = {
++	.prepare = pm_sleep_ptr(spi_hid_core_pm_prepare),
++	.complete = pm_sleep_ptr(spi_hid_core_pm_complete),
+ 	SYSTEM_SLEEP_PM_OPS(spi_hid_core_pm_suspend, spi_hid_core_pm_resume)
+ };
+ 
