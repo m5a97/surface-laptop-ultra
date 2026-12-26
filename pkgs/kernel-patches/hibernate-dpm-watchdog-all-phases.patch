@@ -1,0 +1,104 @@
+Subject: [PATCH] PM: sleep: DPM watchdog for the late, noirq and early phases
+
+The watchdog covers only the main suspend and resume callbacks. A device that
+hangs in the late or noirq phase stops the machine without a trace: s2idle after
+a hibernation does that here. Cover all phases, and run the timer on another CPU,
+so that it also fires when the CPU of the callback is stuck.
+
+diff -ru a/drivers/base/power/main.c b/drivers/base/power/main.c
+--- a/drivers/base/power/main.c	2026-12-26 10:49:21.985752533 +0100
++++ b/drivers/base/power/main.c	2026-12-26 10:49:21.993364533 +0100
+@@ -634,6 +634,7 @@
+ static void dpm_watchdog_set(struct dpm_watchdog *wd, struct device *dev)
+ {
+ 	struct timer_list *timer = &wd->timer;
++	unsigned int cpu;
+ 
+ 	if (!dpm_watchdog_enabled)
+ 		return;
+@@ -645,7 +646,12 @@
+ 	timer_setup_on_stack(timer, dpm_watchdog_handler, 0);
+ 	/* use same timeout value for both suspend and resume */
+ 	timer->expires = jiffies + HZ * dpm_watchdog_warning_timeout;
+-	add_timer(timer);
++	/* Not on this CPU: it may be the one that gets stuck, in a register access */
++	cpu = cpumask_any_but(cpu_online_mask, raw_smp_processor_id());
++	if (cpu < nr_cpu_ids)
++		add_timer_on(timer, cpu);
++	else
++		add_timer(timer);
+ }
+ 
+ /**
+@@ -802,6 +808,7 @@
+ 	const char *info = NULL;
+ 	bool skip_resume;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_RESUME(0);
+@@ -868,7 +875,9 @@
+ 	}
+ 
+ Run:
++	dpm_watchdog_set(&wd, dev);
+ 	error = dpm_run_callback(callback, dev, state, info);
++	dpm_watchdog_clear(&wd);
+ 
+ Skip:
+ 	dev->power.is_noirq_suspended = false;
+@@ -971,6 +980,7 @@
+ 	pm_callback_t callback = NULL;
+ 	const char *info = NULL;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_RESUME(0);
+@@ -1012,7 +1022,9 @@
+ 	}
+ 
+ Run:
++	dpm_watchdog_set(&wd, dev);
+ 	error = dpm_run_callback(callback, dev, state, info);
++	dpm_watchdog_clear(&wd);
+ 
+ Skip:
+ 	dev->power.is_late_suspended = false;
+@@ -1508,6 +1520,7 @@
+ 	pm_callback_t callback = NULL;
+ 	const char *info = NULL;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_SUSPEND(0);
+@@ -1545,7 +1558,9 @@
+ 	}
+ 
+ Run:
++	dpm_watchdog_set(&wd, dev);
+ 	error = dpm_run_callback(callback, dev, state, info);
++	dpm_watchdog_clear(&wd);
+ 	if (error) {
+ 		WRITE_ONCE(async_error, error);
+ 		dpm_save_failed_dev(dev_name(dev));
+@@ -1703,6 +1718,7 @@
+ 	pm_callback_t callback = NULL;
+ 	const char *info = NULL;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_SUSPEND(0);
+@@ -1755,7 +1771,9 @@
+ 	}
+ 
+ Run:
++	dpm_watchdog_set(&wd, dev);
+ 	error = dpm_run_callback(callback, dev, state, info);
++	dpm_watchdog_clear(&wd);
+ 	if (error) {
+ 		WRITE_ONCE(async_error, error);
+ 		dpm_save_failed_dev(dev_name(dev));

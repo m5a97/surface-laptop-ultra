@@ -1,0 +1,396 @@
+Subject: [PATCH] soc: mediatek: power_wrap: probe devices again after a hibernation restore
+
+After a power-off hibernation the SSPM firmware is a fresh instance. It knows
+the devices that the loader kernel probed, and that kernel loads the image
+before the modules are loaded: SPI0, SPI2, SPI3 and the USB4 host routers are
+missing. A request for a device that the SSPM does not know can hang it. The
+sensor hub on SPI often returned garbage after a restore.
+
+Remember which devices were probed, and which of them by built-in drivers, as
+in the loader kernel. After a restore, probe what is missing before the first
+request for it. When the restore is complete, probe the rest and send the last
+D-state again. That includes the USB4 routers with the D0 that
+their driver sends after the probe.
+The DSPs are probed again in the SOF driver, which marks them as known.
+
+The SSPM counts: a second D0 for a device that is in D0 already keeps it powered
+after the next D3. The xHCI controllers got one on every restore,
+because their freeze callback sends no D3, and stayed powered in the next s2idle.
+The probe above leaves a device in D0, too. Drop a D0 that changes nothing.
+
+Whether this is a restore was read from a __nosavedata flag. That does not work
+on arm64 with KASLR: the page is at another address in the loader kernel. Count
+the restores in the arch code instead, where in_suspend is fixed up already.
+
+diff -ru a/arch/arm64/kernel/hibernate.c b/arch/arm64/kernel/hibernate.c
+--- a/arch/arm64/kernel/hibernate.c	2026-12-25 19:29:50.474358868 +0100
++++ b/arch/arm64/kernel/hibernate.c	2026-12-25 19:29:50.497820472 +0100
+@@ -44,6 +44,12 @@
+  */
+ extern int in_suspend;
+ 
++/*
++ * How often this kernel was restored from an image. For drivers that must tell
++ * a restore from an aborted hibernation: __nosavedata does not work, see above.
++ */
++unsigned int arm64_hibernate_restores;
++
+ /* Do we need to reset el2? */
+ #define el2_reset_needed() (is_hyp_nvhe())
+ 
+@@ -381,6 +387,7 @@
+ 		 * the memory
+ 		 */
+ 		in_suspend = 0;
++		arm64_hibernate_restores++;
+ 
+ 		sleep_cpu = -EINVAL;
+ 		__cpu_suspend_exit();
+diff -ru a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c	2026-12-25 19:20:41.518366623 +0100
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c	2026-12-26 12:42:40.442288966 +0100
+@@ -16,6 +16,12 @@
+ 
+ #include "power_wrap.h"
+ 
++#ifdef CONFIG_HIBERNATION
++extern unsigned int arm64_hibernate_restores;	/* arch/arm64/kernel/hibernate.c */
++#else
++#define arm64_hibernate_restores 0
++#endif
++
+ /*
+  *	ACPI _DSM UUID for DPM
+  *	(64B66B51-38F7-3391-C689-4FA2109179AB)
+@@ -46,6 +52,24 @@
+ static struct pwrap_dev_ctrl dev_ctrl;
+ 
+ /*
++ * Devices that were probed at the SSPM and their last D-state request, by index
++ * into dev_ctrl.configs. After a hibernation the SSPM is a fresh instance: it knows
++ * only what the loader kernel probed, and that kernel stops before the modules
++ * are loaded. That is what the built-in drivers of this kernel probed at boot. A
++ * request for a device it does not know can hang it.
++ */
++#define PWRAP_MAX_DEVS	128
++static DECLARE_BITMAP(pwrap_probed, PWRAP_MAX_DEVS);
++static DECLARE_BITMAP(pwrap_builtin, PWRAP_MAX_DEVS);	/* pwrap_probed after the initcalls */
++static DECLARE_BITMAP(pwrap_known, PWRAP_MAX_DEVS);	/* to the running SSPM instance */
++static unsigned int pwrap_known_restores;	/* arm64_hibernate_restores of pwrap_known */
++#define PWRAP_STATE_PROBED	0		/* in D0, no request since the probe */
++#define PWRAP_STATE_UNKNOWN	U32_MAX		/* the last request got no answer */
++static u32 pwrap_last_state[PWRAP_MAX_DEVS];	/* one of these or the composite word */
++/* Held over the decision, the request and the update of the state above */
++static DEFINE_MUTEX(pwrap_known_lock);
++
++/*
+  * DVFSRC enable flag in SPM SYSRAM.
+  *
+  * The Windows PEP driver (ppmnotify.c, PepPpmLpiSupported()) writes a DVFSRC
+@@ -193,6 +217,92 @@
+ 	return NULL;
+ }
+ 
++static int pwrap_scmi_send(struct pwrap_dev_config *cfg, u8 action_idx, u32 composite)
++{
++	return sspm_ci_set(cfg->scmi_config.feat_id,
++			   cfg->scmi_config.dev_id,
++			   composite,
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_01],
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_02],
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_03]);
++}
++
++static int pwrap_cfg_index(struct pwrap_dev_config *cfg)
++{
++	ptrdiff_t idx = cfg - dev_ctrl.configs;
++
++	return idx >= 0 && idx < min_t(u64, dev_ctrl.count, PWRAP_MAX_DEVS) ? idx : -1;
++}
++
++/* First use after a restore: the SSPM is a new instance. Caller holds pwrap_known_lock. */
++static void pwrap_check_restore(void)
++{
++	unsigned int restores = READ_ONCE(arm64_hibernate_restores);
++
++	if (pwrap_known_restores == restores)
++		return;
++	bitmap_copy(pwrap_known, pwrap_builtin, PWRAP_MAX_DEVS);
++	pr_info("pwrap: restore %u, %u of %u probed devices known to the new SSPM instance\n",
++		restores, bitmap_weight(pwrap_known, PWRAP_MAX_DEVS),
++		bitmap_weight(pwrap_probed, PWRAP_MAX_DEVS));
++	pwrap_known_restores = restores;
++}
++
++static bool pwrap_state_is_d3(struct pwrap_dev_config *cfg, u32 composite)
++{
++	u32 word = cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00];
++
++	return composite == PWRAP_SCMI_DEV_ACT_PAYLOAD(word, DEV_STA_D3, 1, 0) ||
++	       composite == PWRAP_SCMI_DEV_ACT_PAYLOAD(word, DEV_STA_D3, 1, 1);
++}
++
++/* The USB4 host routers: their driver sends D0 right after the probe and never D3 */
++static bool pwrap_is_usb4(struct pwrap_dev_config *cfg)
++{
++	return strstarts(cfg->device_path, "\\_SB_.UBF");
++}
++
++/*
++ * After a hibernation restore: probe a device again that the image kernel had
++ * probed and the loader kernel had not. The probe leaves the device in D0. With
++ * @replay_state a D3 follows if that was the last state, and for the USB4 routers
++ * the D0 that their driver sends after the probe; otherwise the caller is about to
++ * send a state. Does nothing in all other cases. Caller holds
++ * pwrap_known_lock.
++ */
++static int pwrap_make_known(struct pwrap_dev_config *cfg, bool replay_state)
++{
++	int idx = pwrap_cfg_index(cfg);
++	u32 state;
++	int ret;
++
++	lockdep_assert_held(&pwrap_known_lock);
++	pwrap_check_restore();
++	if (idx < 0 || !test_bit(idx, pwrap_probed) || test_bit(idx, pwrap_known))
++		return 0;
++
++	ret = pwrap_scmi_send(cfg, SCMI_DEV_PROBE,
++			      cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_00]);
++	if (ret) {
++		pr_warn("pwrap: probing %s again after the restore failed (%d)\n",
++			cfg->device_path, ret);
++		return ret;
++	}
++
++	set_bit(idx, pwrap_known);
++	state = pwrap_last_state[idx];
++	pwrap_last_state[idx] = PWRAP_STATE_PROBED;
++	if (replay_state && state != PWRAP_STATE_PROBED && state != PWRAP_STATE_UNKNOWN &&
++	    (pwrap_state_is_d3(cfg, state) || pwrap_is_usb4(cfg))) {
++		ret = pwrap_scmi_send(cfg, SCMI_DEV_STATE, state);
++		pwrap_last_state[idx] = ret ? PWRAP_STATE_UNKNOWN : state;
++	}
++
++	pr_info("pwrap: probed %s again after the restore, state %#x (%d)\n",
++		cfg->device_path, pwrap_last_state[idx], ret);
++	return ret;
++}
++
+ /*
+  * Common SCMI dispatch helper.
+  * Logs the raw payload, then calls sspm_ci_set() with the provided composite
+@@ -200,10 +310,12 @@
+  * Returns the sspm_ci_set() return value, or -EINVAL if control_type is not
+  * CTRL_BY_SCMI.
+  */
+-static int pwrap_scmi_dispatch(struct pwrap_dev_config *cfg,
+-				   u8 action_idx, u32 composite,
+-				   const char *action_name)
++static int __pwrap_scmi_dispatch(struct pwrap_dev_config *cfg,
++				 u8 action_idx, u32 composite,
++				 const char *action_name)
+ {
++	int ret;
++
+ 	if (cfg->control_type != CTRL_BY_SCMI) {
+ 		pr_warn("%s: control type 0x%x is not scmi for dev %s\n",
+ 			action_name, cfg->control_type, cfg->device_path);
+@@ -219,12 +331,61 @@
+ 		cfg->scmi_config.data[action_idx][SCMI_DATA_02],
+ 		cfg->scmi_config.data[action_idx][SCMI_DATA_03]);
+ 
+-	return sspm_ci_set(cfg->scmi_config.feat_id,
+-			   cfg->scmi_config.dev_id,
+-			   composite,
+-			   cfg->scmi_config.data[action_idx][SCMI_DATA_01],
+-			   cfg->scmi_config.data[action_idx][SCMI_DATA_02],
+-			   cfg->scmi_config.data[action_idx][SCMI_DATA_03]);
++	ret = pwrap_make_known(cfg, action_idx != SCMI_DEV_STATE);
++	if (ret)
++		return ret;
++
++	return pwrap_scmi_send(cfg, action_idx, composite);
++}
++
++static int pwrap_scmi_dispatch(struct pwrap_dev_config *cfg,
++			       u8 action_idx, u32 composite,
++			       const char *action_name)
++{
++	guard(mutex)(&pwrap_known_lock);
++	return __pwrap_scmi_dispatch(cfg, action_idx, composite, action_name);
++}
++
++/*
++ * As above for a D-state request, which is remembered.
++ *
++ * The SSPM seems to count: with a D0 for a device that is in D0 already, the next D3
++ * leaves it powered. xHCI did that on a hibernation restore. Its freeze callback
++ * sends no D3, so the loader kernel hands the controllers over in D0. The image was
++ * made after the same freeze callbacks, so the state remembered in it is also the
++ * one that the loader kernel left behind. Drop such a D0.
++ *
++ * Not for the USB4 routers, which get a D0 after the probe in a fresh boot, too.
++ */
++static int pwrap_send_state(struct pwrap_dev_config *cfg, u32 composite,
++			    const char *action_name)
++{
++	int idx = pwrap_cfg_index(cfg);
++	u32 last;
++	int ret;
++
++	guard(mutex)(&pwrap_known_lock);
++	if (idx < 0)
++		return __pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, action_name);
++
++	ret = pwrap_make_known(cfg, false);
++	if (ret)
++		return ret;
++
++	last = pwrap_last_state[idx];
++	if (test_bit(idx, pwrap_probed) && !pwrap_state_is_d3(cfg, composite) &&
++	    last != PWRAP_STATE_UNKNOWN && !pwrap_state_is_d3(cfg, last) &&
++	    !pwrap_is_usb4(cfg)) {
++		pr_info("pwrap: %s is in D0 already, request dropped\n", cfg->device_path);
++		return 0;
++	}
++
++	ret = __pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, action_name);
++	if (!ret)
++		pwrap_last_state[idx] = composite;
++	else if (ret == -ETIMEDOUT)
++		pwrap_last_state[idx] = PWRAP_STATE_UNKNOWN;
++	return ret;
+ }
+ 
+ int mtk_pwrap_dev_request(void *dev_cfg)
+@@ -336,12 +497,21 @@
+ int mtk_pwrap_dev_remove(void *dev_cfg)
+ {
+ 	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	int idx, ret;
+ 
+ 	if (!cfg)
+ 		return -ENODEV;
+-	return pwrap_scmi_dispatch(cfg, SCMI_DEV_ADANDON,
+-				   cfg->scmi_config.data[SCMI_DEV_ADANDON][SCMI_DATA_00],
+-				   __func__);
++	guard(mutex)(&pwrap_known_lock);
++	ret = __pwrap_scmi_dispatch(cfg, SCMI_DEV_ADANDON,
++				    cfg->scmi_config.data[SCMI_DEV_ADANDON][SCMI_DATA_00],
++				    __func__);
++	idx = pwrap_cfg_index(cfg);
++	if (!ret && idx >= 0) {
++		clear_bit(idx, pwrap_probed);
++		clear_bit(idx, pwrap_known);
++		pwrap_last_state[idx] = PWRAP_STATE_PROBED;
++	}
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(mtk_pwrap_dev_remove);
+ 
+@@ -354,7 +524,7 @@
+ 		return -ENODEV;
+ 	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
+ 		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D3, 1, sys_trans);
+-	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
++	return pwrap_send_state(cfg, composite, __func__);
+ }
+ EXPORT_SYMBOL_GPL(mtk_pwrap_dev_suspend);
+ 
+@@ -367,7 +537,7 @@
+ 		return -ENODEV;
+ 	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
+ 		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D0, 0, sys_trans);
+-	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
++	return pwrap_send_state(cfg, composite, __func__);
+ }
+ EXPORT_SYMBOL_GPL(mtk_pwrap_dev_resume);
+ 
+@@ -412,6 +582,9 @@
+ 
+ 	pr_info("%s: Device found at path %s\n", __func__, cfg->device_path);
+ 
++	guard(mutex)(&pwrap_known_lock);
++	pwrap_check_restore();
++
+ 	if (cfg->control_type == CTRL_BY_SCMI) {
+ 		pr_info("%s: control type is scmi, payload: 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x\n",
+ 			__func__,
+@@ -434,6 +607,14 @@
+ 			pr_warn("%s: scmi ret = %d for device \"%s\"\n",
+ 					__func__, ret, acpi_path);
+ 			cfg = NULL;
++		} else {
++			int idx = pwrap_cfg_index(cfg);
++
++			if (idx >= 0) {
++				pwrap_last_state[idx] = PWRAP_STATE_PROBED;
++				set_bit(idx, pwrap_known);
++				set_bit(idx, pwrap_probed);
++			}
+ 		}
+ 	}
+ 	return (void *) cfg;
+@@ -448,24 +629,44 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_pwrap_dev_supports_state_control);
+ 
++/* arm64_hibernate_restores when this kernel started a hibernation */
++static unsigned int pwrap_hibernate_restores;
++
++static int __init pwrap_save_builtin(void)
++{
++	bitmap_copy(pwrap_builtin, pwrap_probed, PWRAP_MAX_DEVS);
++	return 0;
++}
++late_initcall_sync(pwrap_save_builtin);
++
+ /*
+- * Set when this kernel starts a hibernation and cleared when it ends. The
+- * flag is __nosavedata, so it is not part of the image: a kernel restored
+- * from an image keeps the value of the loader kernel, which never set it.
+- * After an aborted hibernation (a failed freeze, a wakeup event) the same
+- * kernel runs the .restore callbacks too, and then the flag is still set.
++ * The devices that nobody has sent a request for since the restore. The USB4 routers
++ * always belong to them.
+  */
+-static bool pwrap_hibernating __nosavedata;
++static void pwrap_make_all_known(void)
++{
++	for (int i = 0; i < min_t(u64, dev_ctrl.count, PWRAP_MAX_DEVS); i++) {
++		struct pwrap_dev_config *cfg = &dev_ctrl.configs[i];
++
++		/* The SSPM does not answer for routers that were released at boot */
++		if (pwrap_is_usb4(cfg) && mtk_pwrap_usb4_released())
++			continue;
++		guard(mutex)(&pwrap_known_lock);
++		pwrap_make_known(cfg, true);
++	}
++}
+ 
+ static int pwrap_pm_notify(struct notifier_block *nb, unsigned long action,
+ 			   void *data)
+ {
+ 	switch (action) {
+ 	case PM_HIBERNATION_PREPARE:
+-		WRITE_ONCE(pwrap_hibernating, true);
++		pwrap_hibernate_restores = READ_ONCE(arm64_hibernate_restores);
+ 		break;
+ 	case PM_POST_HIBERNATION:
+-		WRITE_ONCE(pwrap_hibernating, false);
++		if (mtk_pwrap_restored_from_hibernation())
++			pwrap_make_all_known();
++		pwrap_hibernate_restores = READ_ONCE(arm64_hibernate_restores);
+ 		break;
+ 	}
+ 	return NOTIFY_DONE;
+@@ -485,7 +686,7 @@
+  */
+ bool mtk_pwrap_restored_from_hibernation(void)
+ {
+-	return !READ_ONCE(pwrap_hibernating);
++	return READ_ONCE(arm64_hibernate_restores) != pwrap_hibernate_restores;
+ }
+ EXPORT_SYMBOL_GPL(mtk_pwrap_restored_from_hibernation);
+ 

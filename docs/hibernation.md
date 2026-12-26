@@ -1,9 +1,19 @@
 # Hibernation
 
-Status: experimental, off by default. On one Surface Laptop Ultra (128 GB),
-`systemctl hibernate` with a real power-off worked three times out of three on
-2026-12-24, with the NVIDIA driver loaded and Plasma (Wayland) and all
-applications open. Save your work first: three successes don't prove much.
+Status: experimental, off by default. Hibernation itself works, **sleeping
+afterwards does not**.
+
+On one Surface Laptop Ultra (128 GB), with the NVIDIA driver loaded and Plasma
+(Wayland) and all applications open, the laptop came back from 10 of 10
+power-offs between 2026-12-24 and 2026-12-26.
+
+> [!WARNING]
+> **After a resume, restart before the laptop sleeps again.** In all 5 sessions
+> where it slept after a resume with no driver reloaded first, it hung in one of
+> the first sleeps (suspend-to-idle): black screen, no reaction, only holding
+> the power button helps. Unsaved work is lost, and on battery it runs until it
+> is empty. In a fresh boot, sleep works. See
+> [Sleep after a resume](#sleep-after-a-resume).
 
 ## Enable
 
@@ -32,14 +42,15 @@ hibernation is then refused.
 ## Works after a resume
 
 - The desktop and running GPU applications. 13 test images held in GPU memory
-  came back bit for bit each time.
-- Sound (one hibernation so far; the two before `pinctrl-drive-strength` came
-  back without).
+  came back bit for bit every time they were checked.
+- Sound, with `pinctrl-drive-strength`.
 - Wi-Fi (up to a minute to reconnect), Bluetooth, swap, `nvidia-smi`.
 - An aborted hibernation brings the desktop back.
 
 ## Doesn't work
 
+- **Sleep after a resume**, see above. Closing the lid or an idle timeout is
+  enough to trigger the hang.
 - **CUDA programs**: hibernation is refused while one runs.
 - **Much memory in use**: refused above half of the RAM minus 3 GiB, or if it
   doesn't fit into the free swap.
@@ -48,15 +59,31 @@ hibernation is then refused.
   `SECURE_KEY_CONTAINER_BACKEND=keyctl` moves its key to the kernel keyring.
 - Hybrid sleep and suspend-then-hibernate are off: they would skip the hook.
   Nothing hibernates by itself after a long sleep.
+- The keyboard light stays off until it is switched on again.
 - About 50 s of black screen before the image is written. "hard LOCKUP"
   messages in that time are harmless.
 
-Not tested: external displays, USB4 devices, hours or days switched off, many
-cycles in a row, other memory sizes, GNOME.
+Not tested: a second hibernation in the same session, external displays, USB4
+devices, a night switched off, other memory sizes, GNOME.
 
-If the GPU doesn't come back, the kernel panics and reboots after 10 s; the log
-is in `/var/lib/systemd/pstore`. Black for five minutes, or hot: hold the power
-button.
+If the GPU doesn't come back, or a driver hangs on the way, the kernel is meant
+to panic and reboot after 10 s, with the log in `/var/lib/systemd/pstore`. The
+hangs in sleep never got that far. Black for five minutes, or hot: hold the
+power button.
+
+## Sleep after a resume
+
+Not solved yet. Known so far (2026-12-26):
+
+- It hangs once the drivers are suspended, also with `pm_test=platform`, so
+  before the SoC really sleeps. The whole machine stops, without a panic or log.
+- Unbinding the USB4 routers and the light sensor hub after a resume and binding
+  them again later gave 31 sleeps without a hang. Only registering the USB4
+  routers with the power controller again (`power-wrap-reprobe`) wasn't enough.
+- Suspected: the light sensor hub. Its interrupt line fired more than 100,000
+  times in 95 s after a resume. One gap is known: the power-off clears the trigger
+  types in the interrupt controller, and `mtk_eint_do_resume()` restores only the
+  mask. A patch for that is being reviewed; it hasn't run yet and isn't included.
 
 ## How it works
 

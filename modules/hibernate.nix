@@ -14,6 +14,12 @@
 #  - sof-dsp-reprobe, soundwire-sspm, pinctrl-drive-strength: sound setup that
 #    otherwise happens once at boot: DSP power domains, SSPM votes, pin bias,
 #    bus restart, and the 8 mA of nixos-on-arm's sdw_pad_drive.
+#  - power-wrap-reprobe: the SSPM forgets every device at a power-off. Register
+#    what the loader kernel does not, and drop a second D0, which would keep a
+#    device powered in the next s2idle.
+#  - soundwire-no-gated-access: no transfer while the clock of the bus is off.
+#  - pci-pwrap-panic, dpm-watchdog-all-phases: panic with a log where the laptop
+#    stopped without a trace.
 # The approach of the first ones is from
 # github.com/siliconpravda/nvidia-n1x-linux-hibernate.
 { nixos-on-arm }:
@@ -173,6 +179,10 @@ in
         "clean-image-to-poc"
         "soundwire-sspm"
         "pinctrl-drive-strength"
+        "soundwire-no-gated-access"
+        "power-wrap-reprobe"
+        "pci-pwrap-panic"
+        "dpm-watchdog-all-phases"
       ]
     );
 

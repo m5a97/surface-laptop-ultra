@@ -1,0 +1,50 @@
+Subject: [PATCH] PCI: mediatek: power_wrap: panic instead of halting silently
+
+When the SSPM does not answer a D3 or D0 request for a PCI host, the driver calls
+machine_halt(): all CPUs stop with interrupts off, nothing is logged, no wake
+source works, and the battery drains. Panic instead, so that the reason can reach
+pstore and the machine restarts.
+
+diff -ru a/drivers/pci/pci-mtk-pwrap.c b/drivers/pci/pci-mtk-pwrap.c
+--- a/drivers/pci/pci-mtk-pwrap.c	2026-12-25 23:27:02.067515437 +0100
++++ b/drivers/pci/pci-mtk-pwrap.c	2026-12-25 23:30:48.843811122 +0100
+@@ -294,17 +294,15 @@
+ 	return managed;
+ }
+ 
+-static void __noreturn mtk_pci_pwrap_fail_stop(void)
++static void __noreturn mtk_pci_pwrap_fail_stop(const char *path, const char *what, int err)
+ {
+ 	/*
+-	 * Do not return to PCI when host accessibility is unknown.  Avoid the
+-	 * panic and restart paths because their dump, notifier, and reset
+-	 * handlers may touch a device below the host.  MTK_POWER_WRAP is arm64
+-	 * only, where machine_halt() disables local IRQs and stops other CPUs.
++	 * Do not return to PCI when host accessibility is unknown.  A handler on
++	 * the panic path may touch a device below the host and hang, which is no
++	 * worse than halting here, and otherwise the reason lands in pstore and
++	 * the machine restarts.  Halting drained the battery without a trace.
+ 	 */
+-	machine_halt();
+-	for (;;)
+-		cpu_relax();
++	panic("pwrap: %s request for %s failed (%d)", what, path, err);
+ }
+ 
+ void mtk_pci_pwrap_suspend_noirq(struct pci_dev *pdev)
+@@ -389,7 +387,7 @@
+ 	up_read(&pci_bus_sem);
+ 	mutex_unlock(&pci_rescan_remove_lock);
+ 	if (fatal)
+-		mtk_pci_pwrap_fail_stop();
++		mtk_pci_pwrap_fail_stop(ctrl->acpi_path, "D3", ret);
+ 	mutex_unlock(&mtk_pci_pwrap_gate_lock);
+ 	return;
+ 
+@@ -440,5 +438,5 @@
+ out_unlock:
+ 	mutex_unlock(&mtk_pci_pwrap_lock);
+ 	if (ret)
+-		mtk_pci_pwrap_fail_stop();
++		mtk_pci_pwrap_fail_stop(port->ctrl->acpi_path, "D0", ret);
+ }

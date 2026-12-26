@@ -1,0 +1,119 @@
+Subject: [PATCH] soundwire: mediatek: no register access while the link clock is off
+
+mtk_sdw_suspend() stops the status work and the interrupts, but nothing keeps a
+peripheral driver from starting a transfer afterwards, and the handler of the
+shared interrupt line reads the registers of both links. With the clocks gated,
+such an access can hang the SoC.
+
+Mark the link as gated before it shuts down. Transfers then fail, and the
+interrupt handler leaves the registers alone, until the link is up again.
+
+diff -ru a/drivers/soundwire/mediatek/mtk-sdw.c b/drivers/soundwire/mediatek/mtk-sdw.c
+--- a/drivers/soundwire/mediatek/mtk-sdw.c	2026-12-25 10:24:47.621931860 +0100
++++ b/drivers/soundwire/mediatek/mtk-sdw.c	2026-12-25 10:25:07.724035284 +0100
+@@ -1486,6 +1486,23 @@
+ 		mtk_sdw_link_deinit(mst, i);
+ }
+ 
++/*
++ * Keep transfers and the interrupt handler away from the controller registers
++ * while the link clock is off: an access then can hang the SoC. Waits for a
++ * transfer or handler that is already running.
++ */
++static void mtk_sdw_set_gated(struct mtk_sdw_link *link, bool gated)
++{
++	struct mtk_sdw_core *core = &link->core;
++
++	mutex_lock(&core->bus.msg_lock);
++	WRITE_ONCE(core->gated, gated);
++	mutex_unlock(&core->bus.msg_lock);
++
++	if (gated)
++		synchronize_irq(link->irq);
++}
++
+ static int mtk_sdw_enter_low_power_mode(struct mtk_sdw *mst, int idx)
+ {
+ 	struct mtk_sdw_link *link = &mst->links[idx];
+@@ -1501,6 +1518,7 @@
+ 	cancel_delayed_work_sync(&core->attach_check_work);
+ 	mutex_lock(&core->reset_lock);
+ 	mtk_sdw_enable_irq(core, false);
++	mtk_sdw_set_gated(link, true);
+ 
+ 	ret = mtk_sdw_shutdown_master(core);
+ 	if (ret) {
+@@ -1529,6 +1547,7 @@
+ 		dev_err(mst->dev, "[%d]failed to restore SPM on error path",
+ 			idx);
+ err_spm:
++	mtk_sdw_set_gated(link, false);
+ 	if (mtk_sdw_reinit_master(core))
+ 		dev_err(mst->dev, "[%d]failed to reinit master on error path",
+ 			idx);
+@@ -1558,8 +1577,10 @@
+ 
+ 	sdw_clear_slave_status(&core->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
+ 
++	mtk_sdw_set_gated(link, false);
+ 	ret = mtk_sdw_reinit_master(core);
+ 	if (ret) {
++		mtk_sdw_set_gated(link, true);
+ 		dev_err(mst->dev, "mtk_sdw_reinit_master failed: %d\n", ret);
+ 		mtk_sdw_disable_spm_request(mst, idx);
+ 		mtk_sdw_disable_top_clock(mst, idx);
+diff -ru a/drivers/soundwire/mediatek/mtk-sdw-core.c b/drivers/soundwire/mediatek/mtk-sdw-core.c
+--- a/drivers/soundwire/mediatek/mtk-sdw-core.c	2026-12-25 10:24:47.621931860 +0100
++++ b/drivers/soundwire/mediatek/mtk-sdw-core.c	2026-12-25 10:25:07.720599476 +0100
+@@ -170,6 +170,10 @@
+ 	struct mtk_sdw_core *core = bus_to_core(bus);
+ 	int i, ret = 0;
+ 
++	/* A peripheral driver that still talks to the bus while the system sleeps */
++	if (core->gated)
++		return SDW_CMD_FAIL_OTHER;
++
+ 	ret = mtk_core_prep_msg(core, msg);
+ 	if (ret)
+ 		return SDW_CMD_FAIL_OTHER;
+@@ -244,6 +248,9 @@
+ {
+ 	struct mtk_sdw_core *core = bus_to_core(bus);
+ 
++	if (READ_ONCE(core->gated))
++		return 0;
++
+ 	return core_readl(core, MCP_SLAVESTAT);
+ }
+ 
+@@ -1148,8 +1155,13 @@
+ {
+ 	struct mtk_sdw_core *core = data;
+ 	struct sdw_bus *bus = &core->bus;
+-	u32 intstat = core_readl(core, MCP_INTSTAT);
+-	u32 clearstat;
++	u32 intstat, clearstat;
++
++	/* The line is shared: the other link may still be running */
++	if (READ_ONCE(core->gated))
++		return IRQ_NONE;
++
++	intstat = core_readl(core, MCP_INTSTAT);
+ 
+ 	if (!(intstat & MCP_INT_IRQ)) {
+ 		dev_warn(core->dev,
+diff -ru a/drivers/soundwire/mediatek/mtk-sdw-core.h b/drivers/soundwire/mediatek/mtk-sdw-core.h
+--- a/drivers/soundwire/mediatek/mtk-sdw-core.h	2026-12-25 10:24:47.621931860 +0100
++++ b/drivers/soundwire/mediatek/mtk-sdw-core.h	2026-12-25 10:25:07.717755668 +0100
+@@ -209,6 +209,11 @@
+ 	void __iomem *regs;
+ 	unsigned int curr_clk_freq;
+ 	bool interrupt_enabled;
++	/*
++	 * The link clock is off or about to go off: no register access. Written
++	 * under bus.msg_lock, so no transfer is in flight once it is set.
++	 */
++	bool gated;
+ 	u16 attached_slaves;
+ 	void *priv;
+ 	struct delayed_work status_work;
