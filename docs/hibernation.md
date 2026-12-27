@@ -3,14 +3,15 @@
 Status: experimental, off by default.
 
 On one Surface Laptop Ultra (128 GB), with the NVIDIA driver loaded and Plasma
-(Wayland) and all applications open, the laptop came back from 11 of 11
-power-offs between 2026-12-24 and 2026-12-26.
+(Wayland) and all applications open, the laptop came back from 13 of 13
+power-offs between 2026-12-24 and 2026-12-27, three of them in one session
+without a restart in between. The longest was about 11.5 hours.
 
 > [!WARNING]
 > **Save your work before the laptop sleeps after a resume, or restart first.**
 > Sleep (suspend-to-idle) after a resume used to hang the laptop: black screen,
-> only holding the power button helps. With the latest two patches, 11 of 11
-> sleeps came back, but all in one session and all short. See
+> only holding the power button helps. With the latest two patches, 13 of 13
+> sleeps came back, one of them 2 hours long, but all in one session. See
 > [Sleep after a resume](#sleep-after-a-resume).
 
 ## Enable
@@ -58,19 +59,11 @@ hibernation is then refused.
 - The keyboard light stays off until it is switched on again.
 - About 50 s of black screen before the image is written. "hard LOCKUP"
   messages in that time are harmless.
+- The clock is behind by the time the laptop was off, until the next NTP poll
+  (up to 34 minutes with systemd-timesyncd). Restarting that service corrects
+  it. The cause is being looked into.
 
-Not tested: a long sleep after a resume, a second hibernation in the same
-session, external displays, USB4 devices, a night switched off, other memory
-sizes, GNOME.
-
-Open after the latest test:
-
-- After the last sleep the light sensor read 0 and sent no interrupts. It may
-  just have been dark; not checked yet.
-- One of the speaker amplifiers failed to start its DSP firmware once. A later
-  start was logged.
-- The three full sleeps ended after 13 to 22 s with an interrupt of the power
-  button. Whether somebody pressed it isn't confirmed.
+Not tested: external displays, USB4 devices, other memory sizes, GNOME.
 
 If the GPU doesn't come back, or a driver hangs on the way, the kernel is meant
 to panic and reboot after 10 s, with the log in `/var/lib/systemd/pstore`. The
@@ -97,11 +90,11 @@ Two faults were found, and both are fixed:
   that isn't frozen, so it still talked to the hub when the SPI controller was
   already off. The interrupt line stayed unmasked as well.
 
-With both patches and no driver reloaded, 11 of 11 sleeps after a resume came
-back (2026-12-26): 8 with `pm_test=platform` and 3 full ones, which reached the
-deepest idle state but lasted only 13 to 22 s. The patches were tested together,
-so which of the two stopped the hang is open, and one session doesn't prove that
-it is gone.
+With both patches and no driver reloaded, 13 of 13 sleeps after a resume came
+back (2026-12-26 and 27), all in one session: 8 with `pm_test=platform` and 5
+full ones, of 13 to 22 s (three), 5 minutes with the lid closed, and 2 hours.
+The patches were tested together, so which of the two stopped the hang is open,
+and one session doesn't prove that it is gone.
 
 If it comes back, the next suspect is the USB4 host interface: reloading its
 driver and the one of the sensor hub had also avoided the hang, in 31 sleeps.
