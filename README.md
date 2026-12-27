@@ -99,7 +99,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
 | HDR on the built-in panel | works with `display.hdr`: KWin uses Windows' `SurfaceHDR.icm` (2000 nits peak, 1000 average) and is patched to send that luminance in the HDR metadata (the TCON switches the backlight off at 0 nits). Switch in Display Settings; see [docs/panel-tcon.md](docs/panel-tcon.md) |
 | Suspend (s2idle) | works with `n1x-kernel`, as long as systemd's `RuntimeWatchdogSec` stays off (the SBSA watchdog can't be stopped once armed). See [docs/sleep.md](docs/sleep.md) |
-| Hibernation | experimental, off by default: `hibernate.enable`. Sleep after a resume used to hang. With the fix, 13 of 13 sleeps came back, all in one session; save your work first. See [docs/hibernation.md](docs/hibernation.md) |
+| Hibernation | experimental, off by default: `hibernate.enable`. Sleep after a resume used to hang. With the fix, 15 of 15 sleeps came back, all in one session; save your work first. See [docs/hibernation.md](docs/hibernation.md) |
 | TPM | works with `n1x-kernel` (TPM 2.0 over Arm FF-A): `systemd-analyze has-tpm2`, `systemd-cryptenroll --tpm2-device=auto` |
 
 ## Windows parity

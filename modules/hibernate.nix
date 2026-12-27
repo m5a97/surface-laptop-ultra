@@ -182,6 +182,15 @@ in
             DPM_WATCHDOG_WARNING_TIMEOUT = freeform "20";
           };
         }
+        {
+          # The firmware forgets a date written to the hardware clock at every
+          # power-off. The restore then sees the clock go backwards ("time
+          # travel!") and doesn't add the time spent off. Never written, it
+          # counts on through a power-off.
+          name = "hibernate-rtc-never-written";
+          patch = null;
+          structuredExtraConfig.RTC_SYSTOHC = lib.kernel.no;
+        }
       ]
       ++ map kernelPatch [
         "smmu-v3"

@@ -3,14 +3,14 @@
 Status: experimental, off by default.
 
 On one Surface Laptop Ultra (128 GB), with the NVIDIA driver loaded and Plasma
-(Wayland) and all applications open, the laptop came back from 13 of 13
-power-offs between 2026-12-24 and 2026-12-27, three of them in one session
+(Wayland) and all applications open, the laptop came back from 16 of 16
+power-offs between 2026-12-24 and 2026-12-27, five of them in one session
 without a restart in between. The longest was about 11.5 hours.
 
 > [!WARNING]
 > **Save your work before the laptop sleeps after a resume, or restart first.**
 > Sleep (suspend-to-idle) after a resume used to hang the laptop: black screen,
-> only holding the power button helps. With the latest two patches, 13 of 13
+> only holding the power button helps. With the latest two patches, 15 of 15
 > sleeps came back, one of them 2 hours long, but all in one session. See
 > [Sleep after a resume](#sleep-after-a-resume).
 
@@ -44,6 +44,9 @@ hibernation is then refused.
   came back bit for bit every time they were checked.
 - Sound, with `pinctrl-drive-strength`.
 - Wi-Fi (up to a minute to reconnect), Bluetooth, swap, `nvidia-smi`.
+- The clock: the time spent off is added. For that the kernel no longer writes the
+  hardware clock, which loses a written date at every power-off anyway. After a
+  cold boot the clock is wrong until NTP has synced, as before.
 - An aborted hibernation brings the desktop back.
 
 ## Limits
@@ -59,9 +62,6 @@ hibernation is then refused.
 - The keyboard light stays off until it is switched on again.
 - About 50 s of black screen before the image is written. "hard LOCKUP"
   messages in that time are harmless.
-- The clock is behind by the time the laptop was off, until the next NTP poll
-  (up to 34 minutes with systemd-timesyncd). Restarting that service corrects
-  it. The cause is being looked into.
 
 Not tested: external displays, USB4 devices, other memory sizes, GNOME.
 
@@ -90,9 +90,10 @@ Two faults were found, and both are fixed:
   that isn't frozen, so it still talked to the hub when the SPI controller was
   already off. The interrupt line stayed unmasked as well.
 
-With both patches and no driver reloaded, 13 of 13 sleeps after a resume came
-back (2026-12-26 and 27), all in one session: 8 with `pm_test=platform` and 5
-full ones, of 13 to 22 s (three), 5 minutes with the lid closed, and 2 hours.
+With both patches and no driver reloaded, 15 of 15 sleeps after a resume came
+back (2026-12-26 and 27), all in one session: 8 with `pm_test=platform` and 7
+full ones, three of 13 to 22 s, three of 5 to 6 minutes with the lid closed, and
+one of 2 hours.
 The patches were tested together, so which of the two stopped the hang is open,
 and one session doesn't prove that it is gone.
 
