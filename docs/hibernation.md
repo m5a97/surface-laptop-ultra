@@ -3,15 +3,15 @@
 Status: experimental, off by default.
 
 On one Surface Laptop Ultra (128 GB), with the NVIDIA driver loaded and Plasma
-(Wayland) and all applications open, the laptop came back from 16 of 16
-power-offs between 2026-12-24 and 2026-12-27, five of them in one session
-without a restart in between. The longest was about 11.5 hours.
+(Wayland) and all applications open, the laptop came back from 17 of 17
+power-offs between 2026-12-24 and 2026-12-28, five of them in one session
+without a restart in between. The longest was about 15 h 45 min.
 
 > [!WARNING]
 > **Save your work before the laptop sleeps after a resume, or restart first.**
 > Sleep (suspend-to-idle) after a resume used to hang the laptop: black screen,
-> only holding the power button helps. With the latest two patches, 15 of 15
-> sleeps came back, one of them 2 hours long, but all in one session. See
+> only holding the power button helps. With the latest two patches, 17 of 17
+> sleeps came back, one of them 2 hours long, but in only three sessions. See
 > [Sleep after a resume](#sleep-after-a-resume).
 
 ## Enable
@@ -43,6 +43,9 @@ hibernation is then refused.
 - The desktop and running GPU applications. 13 test images held in GPU memory
   came back bit for bit every time they were checked.
 - Sound, with `pinctrl-drive-strength`.
+  `speaker-amp` also gets a patch with the option on: the amps' firmware load runs
+  for seconds on its own and could access the sound bus with its clock off, which
+  can hang the laptop. Now a sleep waits for it, and none starts until the end.
 - Wi-Fi (up to a minute to reconnect), Bluetooth, swap, `nvidia-smi`.
 - The clock: the time spent off is added. For that the kernel no longer writes the
   hardware clock, which loses a written date at every power-off anyway. After a
@@ -90,12 +93,12 @@ Two faults were found, and both are fixed:
   that isn't frozen, so it still talked to the hub when the SPI controller was
   already off. The interrupt line stayed unmasked as well.
 
-With both patches and no driver reloaded, 15 of 15 sleeps after a resume came
-back (2026-12-26 and 27), all in one session: 8 with `pm_test=platform` and 7
+With both patches and no driver reloaded, 17 of 17 sleeps after a resume came
+back (2026-12-26 to 28). 15 were in one session: 8 with `pm_test=platform` and 7
 full ones, three of 13 to 22 s, three of 5 to 6 minutes with the lid closed, and
-one of 2 hours.
+one of 2 hours. The other two, of 75 and 8 minutes, were in a session each.
 The patches were tested together, so which of the two stopped the hang is open,
-and one session doesn't prove that it is gone.
+and three sessions don't prove that it is gone.
 
 If it comes back, the next suspect is the USB4 host interface: reloading its
 driver and the one of the sensor hub had also avoided the hang, in 31 sleeps.
