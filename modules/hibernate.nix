@@ -24,6 +24,8 @@
 #    stopped without a trace.
 # Light sensor hub (n1x-spi-hid, keep-still-while-asleep): its reset work ran on
 # while the devices were suspended, and its interrupt line stayed unmasked.
+# Speaker amps (speaker-amp.nix, no-firmware-load-during-sleep): no firmware load
+# while the devices are suspended. Applied there when this option is on.
 # The approach of the first ones is from
 # github.com/siliconpravda/nvidia-n1x-linux-hibernate.
 { nixos-on-arm }:

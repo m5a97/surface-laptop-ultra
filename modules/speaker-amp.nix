@@ -27,6 +27,10 @@ let
     pname = "rt1320-sdw-surface";
     version = "7.3-surface1";
     src = "${amp}/module";
+    # No firmware load while the sound bus is off. Only with hibernation
+    # (hibernate.nix), so that nothing changes without it.
+    patches = lib.optional (config.hardware.surface-laptop-ultra.hibernate.enable or false)
+      ../pkgs/rt1320/no-firmware-load-during-sleep.patch;
     nativeBuildInputs = kernel.moduleBuildDependencies;
     makeFlags = [
       "-C" "${kernel.dev}/lib/modules/${kernel.modDirVersion}/build"

@@ -1,0 +1,183 @@
+Subject: [PATCH] rt1320: no DSP firmware load while the system sleeps
+
+The firmware load runs from a work item for several seconds and bypasses the
+regmap cache, so it keeps accessing the bus after the amp is suspended. When the
+SoundWire controller has gated its clocks by then, the access can hang the SoC.
+
+Wait for a running load in .prepare, before the first device suspends, and
+start none until .complete. Stop a download at the first failed write: with a
+dead bus every byte would run into a timeout, and .prepare waits for the end.
+
+diff -ru a/rt1320-sdw.c b/rt1320-sdw.c
+--- a/rt1320-sdw.c	2026-12-28 11:12:45.760192198 +0000
++++ b/rt1320-sdw.c	2026-12-28 11:12:45.767517954 +0000
+@@ -1241,8 +1241,10 @@
+ 					pm_runtime_mark_last_busy(dev);
+ 					for (j = 0; j < rt1320->bra_msg.sec[i].len; j++) {
+ 						if (rw == RT1320_BRA_WRITE) {
+-							regmap_write(rt1320->regmap,
+-								rt1320->bra_msg.sec[i].addr + j, rt1320->bra_msg.sec[i].buf[j]);
++							/* the DSP does not start with a gap: don't time out on every byte */
++							if (regmap_write(rt1320->regmap,
++								rt1320->bra_msg.sec[i].addr + j, rt1320->bra_msg.sec[i].buf[j]))
++								goto out;
+ 						} else {
+ 							regmap_read(rt1320->regmap, rt1320->bra_msg.sec[i].addr + j, &tmp);
+ 							rt1320->bra_msg.sec[i].buf[j] = tmp;
+@@ -1263,6 +1265,7 @@
+ 		break;
+ 	}
+ 
++out:
+ 	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_mark_last_busy(dev);
+ }
+@@ -2718,6 +2721,11 @@
+ 		container_of(work, struct rt1320_sdw_priv, load_dspfw_work);
+ 	int ret;
+ 
++	if (READ_ONCE(rt1320->sleeping)) {
++		rt1320->load_after_sleep = true;
++		return;
++	}
++
+ 	/*
+ 	 * Hold a runtime PM reference for the whole download: without BRA it is
+ 	 * byte-wise and outlasts the autosuspend delay, and a suspended codec
+@@ -2733,12 +2741,17 @@
+ 
+ 		ctl = rt1320_controls_lock(rt1320);
+ 		mutex_lock(&rt1320_dspfw_mutex);
+-		/* the tuning lives in amp RAM too: restore it with the DSP FW */
+-		rt1320->keep_ps0 = auto_dspfw;
+-		rt1320_dspfw_load_code(rt1320);
+-		rt1320->keep_ps0 = false;
+-		if (auto_dspfw && rt1320->fw_load_done)
+-			rt1320_rae_load(rt1320);
++		if (READ_ONCE(rt1320->sleeping)) {
++			/* waited here for the other amp's load */
++			rt1320->load_after_sleep = true;
++		} else {
++			/* the tuning lives in amp RAM too: restore it with the DSP FW */
++			rt1320->keep_ps0 = auto_dspfw;
++			rt1320_dspfw_load_code(rt1320);
++			rt1320->keep_ps0 = false;
++			if (auto_dspfw && rt1320->fw_load_done)
++				rt1320_rae_load(rt1320);
++		}
+ 		mutex_unlock(&rt1320_dspfw_mutex);
+ 		if (ctl)
+ 			up_write(ctl);
+@@ -2762,6 +2775,11 @@
+ 	struct snd_soc_component *component = rt1320->component;
+ 	int ret;
+ 
++	if (READ_ONCE(rt1320->sleeping)) {
++		rt1320->auto_after_sleep = true;
++		return;
++	}
++
+ 	if (!component || !rt1320->hw_init || rt1320->fw_load_done) {
+ 		dev_dbg(&rt1320->sdw_slave->dev, "auto DSP FW load: nothing to do (component %d hw_init %d loaded %d)\n",
+ 			!!component, rt1320->hw_init, rt1320->fw_load_done);
+@@ -2782,16 +2800,18 @@
+ 		/* same order as a control put: controls_rwsem, then rt1320_dspfw_mutex */
+ 		ctl = rt1320_controls_lock(rt1320);
+ 		mutex_lock(&rt1320_dspfw_mutex);
+-		rt1320->keep_ps0 = true;
+-		rt1320_dspfw_load_code(rt1320);
+-		rt1320->keep_ps0 = false;
+-		if (rt1320->fw_load_done)
+-			rt1320_rae_load(rt1320);
++		if (!READ_ONCE(rt1320->sleeping)) {
++			rt1320->keep_ps0 = true;
++			rt1320_dspfw_load_code(rt1320);
++			rt1320->keep_ps0 = false;
++			if (rt1320->fw_load_done)
++				rt1320_rae_load(rt1320);
++			/* attempted: a DSP that did not start won't on a retry either */
++			rt1320->auto_dspfw_tries = 10;
++		}
+ 		mutex_unlock(&rt1320_dspfw_mutex);
+ 		if (ctl)
+ 			up_write(ctl);
+-		/* attempted: a DSP that did not start won't on a retry either */
+-		rt1320->auto_dspfw_tries = 10;
+ 	}
+ 
+ 	if (ret >= 0) {
+@@ -2804,8 +2824,12 @@
+ 	 * waiting for an idle moment instead of giving up. A failed attempt
+ 	 * set auto_dspfw_tries to 10 above and stops here.
+ 	 */
+-	if (!rt1320->fw_load_done && rt1320->auto_dspfw_tries < 10)
+-		schedule_delayed_work(&rt1320->auto_dspfw_work, msecs_to_jiffies(3000));
++	if (!rt1320->fw_load_done && rt1320->auto_dspfw_tries < 10) {
++		if (READ_ONCE(rt1320->sleeping))
++			rt1320->auto_after_sleep = true;
++		else
++			schedule_delayed_work(&rt1320->auto_dspfw_work, msecs_to_jiffies(3000));
++	}
+ }
+ 
+ /*
+@@ -4324,7 +4348,46 @@
+ 	return ret;
+ }
+ 
++/*
++ * The DSP FW load runs from a work item for several seconds and bypasses the
++ * regmap cache, so cache-only mode does not hold it back. If it is still running
++ * when the SoundWire controller gates its clocks, it accesses an unclocked
++ * controller, which can hang the SoC. Let a running load finish before any device
++ * suspends (it reads its files from the disk) and start none until all are back.
++ */
++static int rt1320_dev_prepare(struct device *dev)
++{
++	struct rt1320_sdw_priv *rt1320 = dev_get_drvdata(dev);
++
++	WRITE_ONCE(rt1320->sleeping, true);
++	/* Queued later, the work items see the flag and only leave a note. */
++	if (cancel_delayed_work_sync(&rt1320->auto_dspfw_work))
++		rt1320->auto_after_sleep = true;
++	if (cancel_work_sync(&rt1320->load_dspfw_work))
++		rt1320->load_after_sleep = true;
++	return 0;
++}
++
++static void rt1320_dev_complete(struct device *dev)
++{
++	struct rt1320_sdw_priv *rt1320 = dev_get_drvdata(dev);
++
++	WRITE_ONCE(rt1320->sleeping, false);
++	/* Read the notes only when no work item that saw the flag is still running. */
++	flush_work(&rt1320->load_dspfw_work);
++	if (cancel_delayed_work_sync(&rt1320->auto_dspfw_work))
++		rt1320->auto_after_sleep = true;
++	if (rt1320->load_after_sleep)
++		schedule_work(&rt1320->load_dspfw_work);
++	if (rt1320->auto_after_sleep)
++		rt1320_auto_dspfw(rt1320);
++	rt1320->load_after_sleep = false;
++	rt1320->auto_after_sleep = false;
++}
++
+ static const struct dev_pm_ops rt1320_pm = {
++	.prepare = pm_sleep_ptr(rt1320_dev_prepare),
++	.complete = pm_sleep_ptr(rt1320_dev_complete),
+ 	SYSTEM_SLEEP_PM_OPS(rt1320_dev_suspend, rt1320_dev_resume)
+ 	RUNTIME_PM_OPS(rt1320_dev_suspend, rt1320_dev_resume, NULL)
+ };
+diff -ru a/rt1320-sdw.h b/rt1320-sdw.h
+--- a/rt1320-sdw.h	2026-12-28 11:12:45.760192198 +0000
++++ b/rt1320-sdw.h	2026-12-28 11:12:45.769250193 +0000
+@@ -210,6 +210,9 @@
+ 	int auto_dspfw_tries;
+ 	bool pde23_on;		/* DAPM last asked PDE23 for PS0 */
+ 	bool keep_ps0;		/* DSP load + RAE in progress: stay in PS0 */
++	bool sleeping;		/* between .prepare and .complete: no DSP FW load */
++	bool load_after_sleep;
++	bool auto_after_sleep;
+ 	struct sdw_bpt_msg bra_msg;
+ };
+ 
